@@ -200,7 +200,7 @@ export async function loadState(key) {
 }
 
 // Other sessions may be syncing the same project: merge only what we touched.
-async function saveState(key, touched) {
+export async function saveState(key, touched) {
   if (!Object.keys(touched).length) return;
   const current = await loadState(key);
   await writeAtomic(stateFile(key), JSON.stringify({ key, sessions: { ...current, ...touched } }, null, 1));
@@ -315,7 +315,8 @@ export async function syncProject({ backend, config, projectDir, key, mode = 'sy
   };
   const install = async (sid, content, etag) => {
     await writeAtomic(file(sid), content);
-    touched[sid] = { size: content.length, sha: sha256(content), etag, at: new Date(now).toISOString() };
+    // "arrived": this content came from elsewhere and has not been resumed here yet.
+    touched[sid] = { size: content.length, sha: sha256(content), etag, at: new Date(now).toISOString(), arrived: true };
   };
   const backup = async (sid, content) => {
     const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');

@@ -21,6 +21,7 @@ import {
   projectDirFor,
   repoKey,
   samePath,
+  saveState,
   SESSION_FILE,
   syncProject,
   withLock,
@@ -267,6 +268,13 @@ async function cmdHook(args) {
 
   if (event === 'SessionStart') {
     if (input.source === 'resume' || input.source === 'fork') {
+      // Only for a session that was downloaded and not resumed here yet. The
+      // working directory recorded in a transcript also changes with every
+      // `cd`, so comparing directories alone would give false alarms.
+      const sid = String(input.session_id || '').toLowerCase();
+      const entry = (await loadState(key))[sid];
+      if (!entry?.arrived) return;
+      await saveState(key, { [sid]: { ...entry, arrived: false } });
       const before = input.transcript_path ? await lastCwd(input.transcript_path) : null;
       if (before && !samePath(before, cwd)) {
         console.log(

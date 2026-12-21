@@ -22,7 +22,7 @@ The plugin's hooks call `session-sync hook`:
 | Hook | What it does |
 |---|---|
 | SessionStart (new session) | Pulls this project's sessions that are newer or missing here, then pushes the local backlog in the background. Prints a line only when something arrived. |
-| SessionStart (resume) | If the conversation was last active in another working directory, tells Claude so: old absolute paths may not exist here. |
+| SessionStart (resume) | The first time a downloaded session is resumed here, tells Claude the working directory changed: old absolute paths may not exist. |
 | Stop, SessionEnd | Pushes the current session in a detached process, so the turn is not delayed. |
 
 Without a config file the hooks do nothing.

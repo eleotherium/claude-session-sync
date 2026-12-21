@@ -1,6 +1,6 @@
 {
   "name": "claude-session-sync",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Carry Claude Code conversations between machines.",
   "type": "module",
   "license": "MIT",
