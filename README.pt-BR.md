@@ -37,6 +37,7 @@ Cada máquina traduz essa chave para a sua própria pasta local. Os hooks fazem 
 |---|---|
 | Você abre o `claude` num repositório | As sessões mais novas ou que faltam aqui são baixadas antes de você digitar. O que só existe aqui sobe em segundo plano. |
 | O Claude termina um turno, ou a sessão acaba | A sessão atual sobe por um processo separado. O turno não atrasa, e o envio continua mesmo fechando o terminal. |
+| Durante um turno longo | O que já foi escrito sobe no máximo uma vez por minuto, então desligar a máquina no meio do turno perde pouco. |
 | Você retoma uma sessão que veio de outro lugar | O Claude é avisado de que a pasta de trabalho mudou e confere os caminhos em vez de confiar nos antigos. |
 
 O armazenamento é qualquer serviço compatível com S3 (Cloudflare R2, AWS S3, Backblaze B2,

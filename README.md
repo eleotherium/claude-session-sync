@@ -37,6 +37,7 @@ Each machine translates between that key and its own local folder. Hooks do the 
 |---|---|
 | You start `claude` in a repository | Sessions that are newer or missing here are downloaded before you type anything. Your local backlog is uploaded in the background. |
 | Claude finishes a turn, or the session ends | The current session is uploaded by a detached process. The turn is not delayed, and the upload survives closing the terminal. |
+| During a long turn | What is already written is uploaded at most once a minute, so turning the machine off mid-turn loses little. |
 | You resume a session that came from elsewhere | Claude is told the working directory changed, so it re-checks paths instead of trusting the old ones. |
 
 Storage is anything S3-compatible (Cloudflare R2, AWS S3, Backblaze B2, MinIO), or a plain
@@ -152,7 +153,7 @@ that was printed along the way. Treat the bucket like a backup of your home dire
   "maxAgeDays": 30,
   "keys": { "/absolute/folder": "custom/key" },
   "exclude": ["_local/*"],
-  "hooks": { "pullOnStart": true, "pushOnStop": true }
+  "hooks": { "pullOnStart": true, "pushOnStop": true, "midTurnSeconds": 60 }
 }
 ```
 
@@ -162,7 +163,7 @@ that was printed along the way. Treat the bucket like a backup of your home dire
 | `maxAgeDays` | Only sessions changed within this many days are synced. `0` means no limit. |
 | `keys` | Force a key for a folder, for example when two clones use different remotes. |
 | `exclude` | Keys never synced. `*` is a wildcard. |
-| `hooks` | Turn the automatic pull or push off. |
+| `hooks` | Turn the automatic pull or push off. `midTurnSeconds` is how often a running turn is uploaded (`0` = only when the turn ends). |
 
 How the key is chosen: the `origin` remote (or the first remote), normalized so
 `https://github.com/Owner/Repo.git`, `git@github.com:Owner/Repo.git` and

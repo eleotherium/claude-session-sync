@@ -24,6 +24,7 @@ The plugin's hooks call `session-sync hook`:
 | SessionStart (new session) | Pulls this project's sessions that are newer or missing here, then pushes the local backlog in the background. Prints a line only when something arrived. |
 | SessionStart (resume) | The first time a downloaded session is resumed here, tells Claude the working directory changed: old absolute paths may not exist. |
 | Stop, SessionEnd | Pushes the current session in a detached process, so the turn is not delayed. |
+| UserPromptSubmit, PostToolUse | Same push while a turn is running, at most once every `hooks.midTurnSeconds` (default 60). |
 
 Without a config file the hooks do nothing.
 
@@ -97,7 +98,7 @@ A local file replaced by a different remote version is first saved in
   "maxAgeDays": 30,
   "keys": { "/absolute/folder": "custom/key" },
   "exclude": ["_local/*"],
-  "hooks": { "pullOnStart": true, "pushOnStop": true }
+  "hooks": { "pullOnStart": true, "pushOnStop": true, "midTurnSeconds": 60 }
 }
 ```
 

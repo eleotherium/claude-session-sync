@@ -4,7 +4,7 @@
 
 import { promises as fs, existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import {
@@ -293,6 +293,21 @@ async function cmdHook(args) {
     if (result.pulled.length || result.forked.length || result.errors.length || result.deferred) {
       console.log(`[session-sync] ${key}: ${summarize(result)}. Sessions from other machines are available in /resume.`);
     }
+    return;
+  }
+
+  // While a long turn is running, push what is already written, at most once
+  // every `midTurnSeconds`, so shutting the machine down loses little.
+  if (event === 'PostToolUse' || event === 'UserPromptSubmit') {
+    const every = Number(config.hooks.midTurnSeconds);
+    if (!config.hooks.pushOnStop || !input.session_id || !(every > 0)) return;
+    const mark = join(homeDir(), 'locks', `${input.session_id}.last`);
+    try {
+      if (Date.now() - (await fs.stat(mark)).mtimeMs < every * 1000) return;
+    } catch {}
+    await fs.mkdir(dirname(mark), { recursive: true });
+    await fs.writeFile(mark, '');
+    detach(['push', '--cwd', cwd, '--project-dir', projectDir, '--key', key, '--session', input.session_id]);
     return;
   }
 

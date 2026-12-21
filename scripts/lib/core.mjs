@@ -63,7 +63,7 @@ export function loadConfig() {
     machine: file.machine,
     keys: file.keys || {},
     exclude: file.exclude || [],
-    hooks: { pullOnStart: true, pushOnStop: true, ...(file.hooks || {}) },
+    hooks: { pullOnStart: true, pushOnStop: true, midTurnSeconds: 60, ...(file.hooks || {}) },
   };
 }
 
