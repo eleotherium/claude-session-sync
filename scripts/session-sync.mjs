@@ -261,7 +261,9 @@ async function cmdHook(args) {
   const event = args._[1] || input.hook_event_name;
   const config = loadConfig();
   if (!config || !input.cwd) return; // not set up: stay silent
-  const cwd = input.cwd;
+  // `input.cwd` follows every `cd` Claude runs, so it cannot identify the
+  // project. CLAUDE_PROJECT_DIR is where the session was started.
+  const cwd = process.env.CLAUDE_PROJECT_DIR && existsSync(process.env.CLAUDE_PROJECT_DIR) ? resolve(process.env.CLAUDE_PROJECT_DIR) : input.cwd;
   const projectDir = input.transcript_path ? dirname(input.transcript_path) : projectDirFor(cwd);
   const key = repoKey(cwd, config);
   if (isExcluded(key, config.exclude)) return;
