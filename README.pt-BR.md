@@ -28,10 +28,17 @@ Duas coisas impedem esse arquivo de acompanhar você:
 As conversas ficam guardadas sob uma chave tirada do **remote do git**, não do caminho:
 
 ```
-sessions/github.com/dono/repo/<id da sessão>.jsonl.gz
+sessions/github.com/dono/repo/<id da sessão>.json                 índice da sessão
+sessions/github.com/dono/repo/.seg/<id da sessão>/<trecho>.gz     um pedaço por envio
 ```
 
-Cada máquina traduz essa chave para a sua própria pasta local. Os hooks fazem o resto:
+Cada máquina traduz essa chave para a sua própria pasta local.
+
+O envio é incremental. Uma conversa só cresce, então cada envio manda apenas as linhas novas
+desde o último (poucos KB, seja qual for o tamanho da conversa) e atualiza o índice. O download
+busca só os pedaços que faltam. Depois de 32 pedaços, o envio seguinte junta tudo em um.
+
+Os hooks fazem o resto:
 
 | Quando | O que acontece |
 |---|---|

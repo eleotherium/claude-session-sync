@@ -130,13 +130,14 @@ export class S3Backend {
     return res;
   }
 
-  // -> [{ key, size, etag, lastModified: Date }]
-  async list(prefix) {
+  // -> [{ key, size, etag, lastModified: Date }]. shallow: only objects directly
+  // under the prefix, not the ones inside deeper "folders".
+  async list(prefix, { shallow = false } = {}) {
     const out = [];
     let token;
     do {
       const res = await this.request('GET', '', {
-        query: { 'list-type': '2', prefix, 'continuation-token': token },
+        query: { 'list-type': '2', prefix, 'continuation-token': token, delimiter: shallow ? '/' : undefined },
       });
       const xml = await res.text();
       for (const block of xml.split('<Contents>').slice(1)) {
@@ -152,16 +153,29 @@ export class S3Backend {
     return out;
   }
 
-  // -> Buffer, or null when the object does not exist
+  // -> Buffer (with an `etag` property), or null when the object does not exist
   async get(key) {
     const res = await this.request('GET', key, { okStatuses: [200, 404] });
     if (res.status === 404) return null;
-    return Buffer.from(await res.arrayBuffer());
+    const buf = Buffer.from(await res.arrayBuffer());
+    buf.etag = cleanEtag(res.headers.get('etag'));
+    return buf;
   }
 
-  // -> { etag }
-  async put(key, buffer, contentType = 'application/octet-stream') {
-    const res = await this.request('PUT', key, { body: buffer, headers: { 'content-type': contentType } });
+  // -> { etag }. With ifMatch (an etag) or ifNoneMatch ('*') the write only
+  // happens if the object is still what the caller saw; otherwise it throws an
+  // error with `conflict: true`.
+  async put(key, buffer, contentType = 'application/octet-stream', { ifMatch, ifNoneMatch } = {}) {
+    const headers = { 'content-type': contentType };
+    if (ifMatch) headers['if-match'] = `"${ifMatch}"`;
+    if (ifNoneMatch) headers['if-none-match'] = ifNoneMatch;
+    let res;
+    try {
+      res = await this.request('PUT', key, { body: buffer, headers });
+    } catch (e) {
+      if (e.status === 412) e.conflict = true;
+      throw e;
+    }
     await res.arrayBuffer().catch(() => {});
     return { etag: cleanEtag(res.headers.get('etag')) };
   }

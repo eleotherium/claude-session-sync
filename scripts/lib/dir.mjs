@@ -22,7 +22,7 @@ export class DirBackend {
     return join(this.root, ...key.split('/'));
   }
 
-  async list(prefix) {
+  async list(prefix, { shallow = false } = {}) {
     const out = [];
     const walk = async (dir) => {
       let entries;
@@ -34,7 +34,9 @@ export class DirBackend {
       }
       for (const entry of entries) {
         const full = join(dir, entry.name);
-        if (entry.isDirectory()) await walk(full);
+        if (entry.isDirectory()) {
+          if (!shallow) await walk(full);
+        }
         else if (entry.isFile() && !entry.name.endsWith('.tmp')) {
           const key = full.slice(this.root.length + 1).split(sep).join('/');
           if (!key.startsWith(prefix)) continue;
@@ -51,15 +53,26 @@ export class DirBackend {
 
   async get(key) {
     try {
-      return await fs.readFile(this.file(key));
+      const buf = await fs.readFile(this.file(key));
+      buf.etag = etagOf(await fs.stat(this.file(key)));
+      return buf;
     } catch (e) {
       if (e.code === 'ENOENT') return null;
       throw e;
     }
   }
 
-  async put(key, buffer) {
+  async put(key, buffer, _contentType, { ifMatch, ifNoneMatch } = {}) {
     const file = this.file(key);
+    if (ifMatch || ifNoneMatch) {
+      let current = null;
+      try {
+        current = etagOf(await fs.stat(file));
+      } catch {}
+      if ((ifNoneMatch && current) || (ifMatch && current !== ifMatch)) {
+        throw Object.assign(new Error(`PUT ${key} refused: it changed since it was read`), { conflict: true });
+      }
+    }
     await fs.mkdir(dirname(file), { recursive: true });
     const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
     await fs.writeFile(tmp, buffer);

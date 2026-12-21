@@ -70,7 +70,8 @@ the transcript is exactly what gets uploaded.
 
 ## How conflicts are handled
 
-Transcripts only grow. If one side is the beginning of the other, the longer one wins.
+Uploads are incremental: each one sends only the lines added since the last, as a segment under
+`.seg/<session id>/`, and rewrites the small `<session id>.json` index. Transcripts only grow. If one side is the beginning of the other, the longer one wins.
 If the same session was continued on two machines without syncing in between, nothing is
 overwritten: this machine keeps its version under the original id, and the other version
 becomes a separate session titled "diverged copy of ...", visible in `/resume` on both.

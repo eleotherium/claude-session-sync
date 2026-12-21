@@ -30,8 +30,13 @@ function world() {
         process.env.SESSION_SYNC_HOME = home;
         const backend = new DirBackend({ path: remote });
         const put = backend.put.bind(backend);
-        backend.put = (...a) => (puts++, put(...a));
-        return syncProject({ backend, config: { prefix: 'sessions', maxAgeDays: 30 }, projectDir, key: KEY, mode, ...extra });
+        const { beforeManifestWrite, ...rest } = extra;
+        backend.put = async (...a) => {
+          puts++;
+          if (beforeManifestWrite && a[0].endsWith('.json')) await beforeManifestWrite();
+          return put(...a);
+        };
+        return syncProject({ backend, config: { prefix: 'sessions', maxAgeDays: 30, machine: name }, projectDir, key: KEY, mode, ...rest });
       },
     };
   };
@@ -195,4 +200,70 @@ test('first contact without saved state: identical, longer and shorter copies', 
   assert.equal(classify({ size: 5 }, { etag: 'y' }, { size: 5, etag: 'x' }), 'remote-ahead');
   assert.equal(classify({ size: 9 }, { etag: 'y' }, { size: 5, etag: 'x' }), 'both-changed');
   assert.ok(existsSync(A.file(sid)));
+});
+
+test('an upload sends only what was added, and a download fetches only what is missing', async () => {
+  const { A, B } = world();
+  const sid = randomUUID();
+  const big = Array.from({ length: 400 }, (_, i) => line(sid, `turn ${i} ${randomUUID()}${randomUUID()}`)).join('');
+  writeFileSync(A.file(sid), big);
+  const first = await A.run('push');
+  await B.run('pull');
+
+  appendFileSync(A.file(sid), line(sid, 'one more turn'));
+  const second = await A.run('push', { only: sid });
+  assert.deepEqual(second.pushed, [sid]);
+  assert.ok(second.bytesUp * 20 < first.bytesUp, `second upload (${second.bytesUp} B) should be a sliver of the first (${first.bytesUp} B)`);
+
+  const pulled = await B.run('pull');
+  assert.deepEqual(pulled.pulled, [sid]);
+  assert.ok(pulled.bytesDown * 20 < first.bytesUp, 'only the new segment is downloaded');
+  assert.equal(readFileSync(B.file(sid), 'utf8'), readFileSync(A.file(sid), 'utf8'));
+});
+
+test('segments are merged into one after many uploads, and late readers still catch up', async () => {
+  const { A, B } = world();
+  const sid = randomUUID();
+  writeFileSync(A.file(sid), line(sid, 'start'));
+  await A.run('push');
+  await B.run('pull'); // B stops here, 40 uploads behind
+  for (let i = 0; i < 40; i++) {
+    appendFileSync(A.file(sid), line(sid, `turn ${i}`));
+    const r = await A.run('push', { only: sid });
+    assert.deepEqual(r.pushed, [sid]);
+  }
+  const segDir = join(A.projectDir, '..', '..', '..', 'remote', 'sessions', ...KEY.split('/'), '.seg', sid);
+  assert.ok(readdirSync(segDir).length <= 33, `segments on the remote: ${readdirSync(segDir).length}`);
+  const r = await B.run('sync');
+  assert.deepEqual([r.pulled, r.errors], [[sid], []]);
+  assert.equal(readFileSync(B.file(sid), 'utf8'), readFileSync(A.file(sid), 'utf8'));
+});
+
+test('two machines writing the same session at the same instant never overwrite each other', async () => {
+  const { A, B } = world();
+  const sid = randomUUID();
+  writeFileSync(A.file(sid), line(sid, 'shared start'));
+  await A.run('push');
+  await B.run('pull');
+  appendFileSync(A.file(sid), line(sid, 'desktop'));
+  appendFileSync(B.file(sid), line(sid, 'laptop'));
+
+  // B reads the remote state, then A's upload lands before B writes.
+  let raced = false;
+  const r = await B.run('push', {
+    only: sid,
+    beforeManifestWrite: async () => {
+      if (raced) return;
+      raced = true;
+      await A.run('push', { only: sid });
+    },
+  });
+  assert.equal(r.deferred, 1);
+  assert.deepEqual(r.pushed, []);
+
+  // Next run: B sees A's version, keeps both.
+  const again = await B.run('sync');
+  assert.equal(again.forked.length, 1);
+  assert.match(readFileSync(B.file(again.forked[0].fork), 'utf8'), /desktop/);
+  assert.match(readFileSync(B.file(sid), 'utf8'), /laptop/);
 });

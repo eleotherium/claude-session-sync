@@ -13,6 +13,7 @@ import {
   homeDir,
   isExcluded,
   lastCwd,
+  listRemote,
   loadConfig,
   loadState,
   log,
@@ -95,6 +96,9 @@ function summarize(result) {
   const parts = [];
   if (result.pulled.length) parts.push(`pulled ${result.pulled.length} (${result.pulled.map(short).join(', ')})`);
   if (result.pushed.length) parts.push(`pushed ${result.pushed.length} (${result.pushed.map(short).join(', ')})`);
+  const kb = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+  if (result.bytesUp) parts.push(`${kb(result.bytesUp)} sent`);
+  if (result.bytesDown) parts.push(`${kb(result.bytesDown)} received`);
   if (result.forked.length) {
     parts.push(`${result.forked.length} diverged, other copy kept as ${result.forked.map((f) => short(f.fork)).join(', ')}`);
   }
@@ -109,7 +113,7 @@ async function runSync(mode, args) {
   const config = requireConfig();
   const { cwd, projectDir, key } = target(args, config);
   if (isExcluded(key, config.exclude)) {
-    return { key, excluded: true, pulled: [], pushed: [], forked: [], errors: [], skippedOld: 0, deferred: 0, unchanged: 0 };
+    return { key, excluded: true, pulled: [], pushed: [], forked: [], errors: [], skippedOld: 0, deferred: 0, unchanged: 0, bytesUp: 0, bytesDown: 0 };
   }
   const backend = makeBackend(config);
   // The lock may run this more than once (another hook asked for one more
@@ -119,12 +123,13 @@ async function runSync(mode, args) {
     const r = await syncProject({ backend, config, projectDir, key, mode, only: args.session, all: Boolean(args.all), deadline: args.deadline });
     if (total) {
       for (const k of ['pulled', 'pushed', 'forked', 'errors']) r[k] = [...total[k], ...r[k]];
+      for (const k of ['bytesUp', 'bytesDown']) r[k] += total[k];
       r.skippedOld = Math.max(r.skippedOld, total.skippedOld);
     }
     return (total = r);
   };
   const result = mode === 'pull' ? await run() : await withLock(args.session || `project-${Buffer.from(key).toString('hex').slice(0, 40)}`, run);
-  if (result.busy) return { key, busy: true, pulled: [], pushed: [], forked: [], errors: [], skippedOld: 0, deferred: 0, unchanged: 0 };
+  if (result.busy) return { key, busy: true, pulled: [], pushed: [], forked: [], errors: [], skippedOld: 0, deferred: 0, unchanged: 0, bytesUp: 0, bytesDown: 0 };
   await log(`${mode} ${key} [${machineName(config)}] ${cwd}: ${summarize(result)}`);
   return result;
 }
@@ -203,13 +208,7 @@ async function cmdStatus(args) {
   }
   const { projectDir, key } = target(args, config);
   const backend = makeBackend(config);
-  const prefix = `${config.prefix}/${key}/`;
-  const [remoteList, saved] = await Promise.all([backend.list(prefix), loadState(key)]);
-  const remote = new Map();
-  for (const o of remoteList) {
-    const name = o.key.slice(prefix.length);
-    if (name.endsWith('.jsonl.gz') && !name.includes('/')) remote.set(name.slice(0, -9), o);
-  }
+  const [remote, saved] = await Promise.all([listRemote(backend, config, key), loadState(key)]);
   const local = new Map();
   if (existsSync(projectDir)) {
     for (const name of await fs.readdir(projectDir)) {

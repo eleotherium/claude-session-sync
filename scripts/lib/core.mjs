@@ -240,8 +240,22 @@ export async function withLock(name, fn) {
 }
 
 // ---------- the sync itself ----------
+//
+// Remote layout, per session:
+//
+//   <prefix>/<key>/<session id>.json                       the manifest
+//   <prefix>/<key>/.seg/<session id>/<start>-<end>-<id>.gz  one segment per upload
+//
+// A transcript only grows, so an upload sends just the bytes added since the
+// last one, as a new segment, and then rewrites the small manifest that lists
+// the segments in order. The manifest also records the hash of the whole
+// content at each segment boundary, which lets either side tell "one copy is
+// the beginning of the other" without downloading anything.
 
-const remoteKeyFor = (config, key, sid) => `${config.prefix}/${key}/${sid}.jsonl.gz`;
+const MAX_SEGMENTS = 32; // past this, the next upload sends the whole file as one segment
+const pad = (n) => String(n).padStart(12, '0');
+const manifestKeyFor = (config, key, sid) => `${config.prefix}/${key}/${sid}.json`;
+const segmentKeyFor = (config, key, sid, name) => `${config.prefix}/${key}/.seg/${sid}/${name}`;
 
 async function listLocal(projectDir) {
   const out = new Map();
@@ -259,13 +273,13 @@ async function listLocal(projectDir) {
   return out;
 }
 
-async function listRemote(backend, config, key) {
+export async function listRemote(backend, config, key) {
   const prefix = `${config.prefix}/${key}/`;
   const out = new Map();
-  for (const obj of await backend.list(prefix)) {
+  for (const obj of await backend.list(prefix, { shallow: true })) {
     const name = obj.key.slice(prefix.length);
-    if (!name.endsWith('.jsonl.gz') || name.includes('/')) continue;
-    const sid = name.slice(0, -9);
+    if (!name.endsWith('.json') || name.includes('/')) continue;
+    const sid = name.slice(0, -5);
     if (SESSION_FILE.test(`${sid}.jsonl`)) out.set(sid.toLowerCase(), obj);
   }
   return out;
@@ -284,6 +298,17 @@ export function classify(local, remote, saved) {
   return 'both-changed';
 }
 
+// How a local copy relates to what a manifest describes, from hashes alone.
+// "unknown": the local copy is shorter but does not end on a segment boundary,
+// so only the actual bytes can tell.
+export function relate(mine, manifest) {
+  if (mine.length === manifest.size) return sha256(mine) === manifest.sha ? 'equal' : 'diverged';
+  if (mine.length > manifest.size) return sha256(mine.subarray(0, manifest.size)) === manifest.sha ? 'local-ahead' : 'diverged';
+  const boundary = manifest.segments.find((s) => s.end === mine.length);
+  if (!boundary) return mine.length === 0 ? 'remote-ahead' : 'unknown';
+  return boundary.sha === sha256(mine) ? 'remote-ahead' : 'diverged';
+}
+
 /**
  * Sync one project folder with its remote key.
  *
@@ -292,34 +317,88 @@ export function classify(local, remote, saved) {
  * Returns { pulled, pushed, forked, skippedOld, errors } with session ids.
  */
 export async function syncProject({ backend, config, projectDir, key, mode = 'sync', only, all = false, deadline, now = Date.now() }) {
-  const result = { key, pulled: [], pushed: [], forked: [], unchanged: 0, skippedOld: 0, deferred: 0, errors: [] };
+  const result = { key, pulled: [], pushed: [], forked: [], unchanged: 0, skippedOld: 0, deferred: 0, errors: [], bytesUp: 0, bytesDown: 0 };
   const canPull = mode !== 'push';
   const canPush = mode !== 'pull';
   const maxAge = all || !config.maxAgeDays ? Infinity : config.maxAgeDays * DAY;
   const fresh = (date) => now - date.getTime() <= maxAge;
+  const at = new Date(now).toISOString();
 
   const [local, remote, saved] = await Promise.all([listLocal(projectDir), listRemote(backend, config, key), loadState(key)]);
   const ids = only ? [only.toLowerCase()] : [...new Set([...local.keys(), ...remote.keys()])];
   const touched = {};
   const file = (sid) => join(projectDir, `${sid}.jsonl`);
+  const remember = (sid, content, etag, extra = {}) => {
+    touched[sid] = { size: content.length, sha: sha256(content), etag, at, ...extra };
+  };
 
   const readLocal = async (sid) => trimToLastNewline(await fs.readFile(file(sid)));
-  const fetchRemote = async (sid) => {
-    const gz = await backend.get(remoteKeyFor(config, key, sid));
-    if (!gz) throw new Error('remote object disappeared');
-    return gunzipSync(gz);
+
+  const readManifest = async (sid) => {
+    const buf = await backend.get(manifestKeyFor(config, key, sid));
+    if (!buf) throw new Error('the remote copy disappeared');
+    const manifest = JSON.parse(buf.toString('utf8'));
+    manifest.etag = buf.etag;
+    return manifest;
   };
-  const upload = async (sid, content) => {
-    const { etag } = await backend.put(remoteKeyFor(config, key, sid), gzipSync(content, { level: 6 }), 'application/gzip');
-    touched[sid] = { size: content.length, sha: sha256(content), etag, at: new Date(now).toISOString() };
+
+  // Bytes of the remote copy from `from` on (`from` must be a segment boundary).
+  const download = async (sid, manifest, from = 0) => {
+    const parts = [];
+    for (const seg of manifest.segments) {
+      if (seg.end <= from) continue;
+      const gz = await backend.get(segmentKeyFor(config, key, sid, seg.name));
+      if (!gz) throw Object.assign(new Error('the remote copy changed while it was being read'), { conflict: true });
+      result.bytesDown += gz.length;
+      parts.push(gunzipSync(gz));
+    }
+    return Buffer.concat(parts);
   };
+
+  // The whole remote copy, checked against its manifest.
+  const fetchAll = async (sid, manifest) => {
+    const content = await download(sid, manifest);
+    if (content.length !== manifest.size || sha256(content) !== manifest.sha) throw new Error('the remote copy does not match its manifest');
+    return content;
+  };
+
+  // Upload what the remote does not have yet. `manifest` is the remote state
+  // this is based on (null for a session that is new to the remote); the
+  // manifest write is refused if someone else changed it meanwhile.
+  const upload = async (sid, content, manifest, { replace = false } = {}) => {
+    const whole = replace || !manifest || manifest.segments.length >= MAX_SEGMENTS;
+    const base = whole ? 0 : manifest.size;
+    const seg = { name: `${pad(base)}-${pad(content.length)}-${randomBytes(4).toString('hex')}.gz`, start: base, end: content.length, sha: sha256(content) };
+    const gz = gzipSync(content.subarray(base), { level: 6 });
+    await backend.put(segmentKeyFor(config, key, sid, seg.name), gz, 'application/gzip');
+    const next = { v: 1, size: content.length, sha: seg.sha, segments: whole ? [seg] : [...manifest.segments.map(({ name, start, end, sha }) => ({ name, start, end, sha })), seg], by: machineName(config), at };
+    let etag;
+    try {
+      ({ etag } = await backend.put(
+        manifestKeyFor(config, key, sid),
+        Buffer.from(JSON.stringify(next)),
+        'application/json',
+        manifest ? { ifMatch: manifest.etag } : { ifNoneMatch: '*' }
+      ));
+    } catch (e) {
+      await backend.del(segmentKeyFor(config, key, sid, seg.name)).catch(() => {});
+      throw e;
+    }
+    result.bytesUp += gz.length;
+    remember(sid, content, etag);
+    if (whole && manifest) {
+      for (const old of manifest.segments) await backend.del(segmentKeyFor(config, key, sid, old.name)).catch(() => {});
+    }
+  };
+
   const install = async (sid, content, etag) => {
     await writeAtomic(file(sid), content);
     // "arrived": this content came from elsewhere and has not been resumed here yet.
-    touched[sid] = { size: content.length, sha: sha256(content), etag, at: new Date(now).toISOString(), arrived: true };
+    remember(sid, content, etag, { arrived: true });
   };
+
   const backup = async (sid, content) => {
-    const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
+    const stamp = at.replace(/[:.]/g, '-');
     await writeAtomic(join(homeDir(), 'backups', `${sid}.${stamp}.jsonl.gz`), gzipSync(content));
   };
 
@@ -342,7 +421,7 @@ export async function syncProject({ backend, config, projectDir, key, mode = 'sy
         }
         const content = await readLocal(sid);
         if (!content.length) continue;
-        await upload(sid, content);
+        await upload(sid, content, null);
         result.pushed.push(sid);
         continue;
       }
@@ -353,60 +432,66 @@ export async function syncProject({ backend, config, projectDir, key, mode = 'sy
           result.skippedOld++;
           continue;
         }
-        await install(sid, await fetchRemote(sid), R.etag);
+        const manifest = await readManifest(sid);
+        await install(sid, await fetchAll(sid, manifest), manifest.etag);
         result.pulled.push(sid);
         continue;
       }
 
+      // Both sides have it. The listing and the saved state settle the common
+      // cases without reading anything.
       const state = classify(L, R, S);
       if (state === 'in-sync') {
         result.unchanged++;
         continue;
       }
+      if (state === 'local-ahead' && !canPush) continue;
+      if (state === 'remote-ahead' && !canPull) continue;
 
-      if (state === 'local-ahead') {
-        if (!canPush) continue;
-        const content = await readLocal(sid);
-        if (content.length === S.size) {
-          result.unchanged++; // only a half-written line so far
-          continue;
-        }
-        // Transcripts only grow; if what we synced is still the beginning of
-        // the file, uploading is safe. Otherwise fall through to a full compare.
-        if (content.length > S.size && sha256(content.subarray(0, S.size)) === S.sha) {
-          await upload(sid, content);
-          result.pushed.push(sid);
-          continue;
-        }
-      }
-
-      if (state === 'remote-ahead') {
-        if (!canPull) continue;
-        const [incoming, mine] = [await fetchRemote(sid), await readLocal(sid)];
-        if (!isPrefix(mine, incoming)) await backup(sid, mine);
-        await install(sid, incoming, R.etag);
-        result.pulled.push(sid);
+      const mine = await readLocal(sid);
+      if (state === 'local-ahead' && mine.length === S.size) {
+        result.unchanged++; // only a half-written line so far
         continue;
       }
+      const manifest = await readManifest(sid);
+      let relation = relate(mine, manifest);
+      let incoming = null;
+      if (relation === 'unknown') {
+        incoming = await fetchAll(sid, manifest);
+        relation = isPrefix(mine, incoming) ? 'remote-ahead' : 'diverged';
+      }
 
-      // No saved state, or both sides moved: look at the actual content.
-      const [incoming, mine] = [await fetchRemote(sid), await readLocal(sid)];
-      if (mine.equals(incoming)) {
-        touched[sid] = { size: mine.length, sha: sha256(mine), etag: R.etag, at: new Date(now).toISOString() };
+      if (relation === 'equal') {
+        remember(sid, mine, manifest.etag, S?.arrived ? { arrived: true } : {});
         result.unchanged++;
-      } else if (isPrefix(mine, incoming)) {
-        if (!canPull) continue;
-        await install(sid, incoming, R.etag);
-        result.pulled.push(sid);
-      } else if (isPrefix(incoming, mine)) {
+      } else if (relation === 'local-ahead') {
         if (!canPush) continue;
-        await upload(sid, mine);
+        await upload(sid, mine, manifest);
         result.pushed.push(sid);
+      } else if (relation === 'remote-ahead') {
+        if (!canPull) continue;
+        // Only the part that is missing here is downloaded.
+        incoming ??= Buffer.concat([mine, await download(sid, manifest, mine.length)]);
+        if (incoming.length !== manifest.size || sha256(incoming) !== manifest.sha) incoming = await fetchAll(sid, manifest);
+        await install(sid, incoming, manifest.etag);
+        result.pulled.push(sid);
       } else {
+        incoming ??= await fetchAll(sid, manifest);
+        const untouched = S && S.size === mine.length && S.sha === sha256(mine);
+        if (untouched) {
+          // This copy has not changed since it was last in sync, so the other
+          // machine already dealt with the divergence (and kept this version
+          // as a separate session). Take its version.
+          if (!canPull) continue;
+          await backup(sid, mine);
+          await install(sid, incoming, manifest.etag);
+          result.pulled.push(sid);
+          continue;
+        }
         // Real divergence: the session was continued on two machines. Keep
         // this machine's version under the original id, and keep the other
         // one as a separate session so nothing is lost.
-        if (S?.forkedEtag !== R.etag) {
+        if (S?.forkedEtag !== manifest.etag) {
           const forkId = randomUUID();
           const title = JSON.stringify({
             type: 'custom-title',
@@ -414,19 +499,24 @@ export async function syncProject({ backend, config, projectDir, key, mode = 'sy
             sessionId: forkId,
           });
           const forked = Buffer.from(incoming.toString('utf8').split(sid).join(forkId) + title + '\n', 'utf8');
-          await install(forkId, forked, undefined);
-          await upload(forkId, forked);
+          await writeAtomic(file(forkId), forked);
+          await upload(forkId, forked, null);
+          touched[forkId].arrived = true;
           result.forked.push({ session: sid, fork: forkId });
-          touched[sid] = { ...(S || {}), forkedEtag: R.etag };
+          touched[sid] = { ...(S || {}), forkedEtag: manifest.etag };
           await saveState(key, touched);
         }
         if (canPush) {
-          await upload(sid, mine);
+          // Replace the remote copy with this machine's, as one whole segment.
+          await upload(sid, mine, manifest, { replace: true });
           result.pushed.push(sid);
         }
       }
     } catch (e) {
-      result.errors.push({ session: sid, message: e.message });
+      // Someone else wrote the same session at the same moment: nothing was
+      // overwritten, and the next run sees the new state.
+      if (e.conflict) result.deferred++;
+      else result.errors.push({ session: sid, message: e.message });
     }
   }
 

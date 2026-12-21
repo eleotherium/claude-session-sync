@@ -28,10 +28,18 @@ Two things keep that file from following you:
 Transcripts are stored remotely under a key taken from the **git remote**, not the path:
 
 ```
-sessions/github.com/owner/repo/<session id>.jsonl.gz
+sessions/github.com/owner/repo/<session id>.json                  index of the session
+sessions/github.com/owner/repo/.seg/<session id>/<range>.gz       one piece per upload
 ```
 
-Each machine translates between that key and its own local folder. Hooks do the rest:
+Each machine translates between that key and its own local folder.
+
+Uploads are incremental. A transcript only grows, so each upload sends just the lines added
+since the last one (a few KB, whatever the size of the conversation) and updates the small
+index. Downloads fetch only the pieces missing locally. After 32 pieces the next upload
+merges them into one.
+
+Hooks do the rest:
 
 | When | What happens |
 |---|---|
@@ -114,7 +122,8 @@ Transcripts only grow, so most of the time one copy is simply the beginning of t
 the longer one wins.
 
 If you continued the same session on two machines without syncing in between, nothing is
-overwritten. The machine that notices keeps its version under the original id; the other
+overwritten (the index is written conditionally, so even two uploads at the same instant cannot
+clobber each other). The machine that notices keeps its version under the original id; the other
 version becomes a separate session titled "diverged copy of ...". Both show up in `/resume`
 on both machines. A local file that gets replaced by a different remote version is saved
 first in `~/.claude/session-sync/backups/`.
@@ -183,7 +192,8 @@ node --test
 ```
 
 The tests simulate two machines sharing a folder remote and cover push, pull, divergence,
-half-written lines and the age window, plus the request signing against the AWS reference vector.
+incremental upload and download, simultaneous writes, half-written lines and the age window,
+plus the request signing against the AWS reference vector.
 
 This is an independent community project. It relies on where Claude Code stores transcripts
 today, which is not a documented interface and may change.
