@@ -1,0 +1,11 @@
+{
+  "name": "claude-session-sync",
+  "owner": { "name": "eleotherium" },
+  "plugins": [
+    {
+      "name": "session-sync",
+      "source": "./",
+      "description": "Carry Claude Code conversations between machines, keyed by git remote instead of folder path."
+    }
+  ]
+}

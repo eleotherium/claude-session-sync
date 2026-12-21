@@ -1,0 +1,10 @@
+{
+  "name": "claude-session-sync",
+  "version": "0.1.0",
+  "description": "Carry Claude Code conversations between machines.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=18" },
+  "bin": { "session-sync": "scripts/session-sync.mjs" },
+  "scripts": { "test": "node --test" }
+}

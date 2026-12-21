@@ -1,0 +1,10 @@
+{
+  "name": "session-sync",
+  "version": "0.1.0",
+  "description": "Carry Claude Code conversations between machines: transcripts are synced to S3-compatible storage (Cloudflare R2, S3, B2, MinIO) and keyed by git remote, so /resume works wherever the repository lives.",
+  "author": { "name": "eleotherium", "url": "https://github.com/eleotherium" },
+  "homepage": "https://github.com/eleotherium/claude-session-sync",
+  "repository": "https://github.com/eleotherium/claude-session-sync",
+  "license": "MIT",
+  "keywords": ["sessions", "sync", "resume", "r2", "s3"]
+}
