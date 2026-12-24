@@ -27,6 +27,8 @@ import {
   syncProject,
   withLock,
 } from './lib/core.mjs';
+import { find } from './lib/find.mjs';
+import { planEverywhere, pullEverywhere } from './lib/projects.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 
@@ -44,17 +46,25 @@ Commands (run inside the project folder):
   pull      Bring sessions that are newer or missing here.
   push      Send sessions that are newer or missing there.
   sync      Both.
+  find      Search the title and text of every conversation, on this machine and
+            in the remote: find <words> [--limit 10]
   hook      Entry point for Claude Code hooks (reads the hook JSON on stdin).
 
 Options:
   --cwd <path>         Act on another project folder instead of the current one.
   --session <id>       Only this session.
   --all                Ignore the max-age window.
+  --everywhere         With pull or status: every project in the remote, each into
+                       its own folder on this machine.
+  --everything         Same as --everywhere --all.
   --key <key>          Use this key instead of the one derived from the git remote.
   --json               Machine-readable output.
 
 Config: ${configPath()}
 Every setting can also come from SESSION_SYNC_* environment variables.`;
+
+// Options without a value, so they never swallow the word that follows.
+const FLAGS = new Set(['all', 'everywhere', 'everything', 'help', 'json']);
 
 function parseArgs(argv) {
   const args = { _: [] };
@@ -67,9 +77,10 @@ function parseArgs(argv) {
     const [name, inline] = a.slice(2).split(/=(.*)/s);
     const camel = name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
     if (inline !== undefined) args[camel] = inline;
-    else if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) args[camel] = argv[++i];
+    else if (!FLAGS.has(camel) && i + 1 < argv.length && !argv[i + 1].startsWith('--')) args[camel] = argv[++i];
     else args[camel] = true;
   }
+  if (args.everything) args.everywhere = args.all = true;
   return args;
 }
 
@@ -92,10 +103,12 @@ function target(args, config) {
   };
 }
 
+const shortList = (sids) => sids.slice(0, 5).map(short).join(', ') + (sids.length > 5 ? ', ...' : '');
+
 function summarize(result) {
   const parts = [];
-  if (result.pulled.length) parts.push(`pulled ${result.pulled.length} (${result.pulled.map(short).join(', ')})`);
-  if (result.pushed.length) parts.push(`pushed ${result.pushed.length} (${result.pushed.map(short).join(', ')})`);
+  if (result.pulled.length) parts.push(`pulled ${result.pulled.length} (${shortList(result.pulled)})`);
+  if (result.pushed.length) parts.push(`pushed ${result.pushed.length} (${shortList(result.pushed)})`);
   const kb = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
   if (result.bytesUp) parts.push(`${kb(result.bytesUp)} sent`);
   if (result.bytesDown) parts.push(`${kb(result.bytesDown)} received`);
@@ -103,7 +116,8 @@ function summarize(result) {
     parts.push(`${result.forked.length} diverged, other copy kept as ${result.forked.map((f) => short(f.fork)).join(', ')}`);
   }
   if (result.skippedOld) parts.push(`${result.skippedOld} older than the max-age window skipped`);
-  if (result.deferred) parts.push(`${result.deferred} left for the next run (time budget)`);
+  if (result.deferred) parts.push(`${result.deferred} left for later`);
+  if (result.lowDisk) parts.push('stopped: the disk is almost full');
   if (result.errors.length) parts.push(`${result.errors.length} failed (${result.errors.map((e) => `${short(e.session)}: ${e.message}`).join('; ')})`);
   if (!parts.length) parts.push('nothing to do');
   return parts.join('; ');
@@ -134,9 +148,71 @@ async function runSync(mode, args) {
   return result;
 }
 
+// Every project in the remote, not just the one in `cwd`.
+async function runEverywhere(args) {
+  const config = requireConfig();
+  const backend = makeBackend(config);
+  const run = () => pullEverywhere({ backend, config, all: Boolean(args.all), skipKey: args.skipKey, deadline: args.deadline });
+  const result = await withLock('everywhere', run);
+  if (!result.busy) await log(`pull everywhere [${machineName(config)}]: ${summarize(result)}`);
+  return result;
+}
+
 // ---------- commands ----------
 
+async function cmdEverywhere(args) {
+  const result = await runEverywhere(args);
+  if (args.json) return console.log(JSON.stringify(result, null, 2));
+  if (result.busy) return console.log('Another pull of every project is already running.');
+  console.log(`All projects: ${summarize(result)}`);
+  for (const h of result.homeless) console.log(`  no folder on this machine: ${h.key} (${h.sessions})`);
+  if (result.errors.length) process.exitCode = 1;
+}
+
+async function cmdStatusEverywhere(args) {
+  const config = requireConfig();
+  const plan = await planEverywhere({ backend: makeBackend(config), config, all: Boolean(args.all) });
+  const rows = plan.map((p) => ({ key: p.key, folder: p.folder?.cwd || null, sessions: p.sessions.size, upToDate: p.upToDate, toPull: p.toPull, old: p.old }));
+  if (args.json) return console.log(JSON.stringify(rows, null, 2));
+  for (const r of rows) {
+    console.log(`${r.key}\n  ${r.folder || '(no folder on this machine)'}`);
+    console.log(`  ${r.sessions} in the remote: ${r.upToDate} up to date, ${r.toPull} to pull, ${r.old} older than the window`);
+  }
+}
+
+async function cmdFind(args) {
+  const words = args._.slice(1).join(' ').split(/\s+/).filter(Boolean);
+  if (!words.length) throw new Error('say what to look for: find <words>');
+  const config = requireConfig();
+  const result = await find({ backend: makeBackend(config), config, words, all: Boolean(args.all) });
+  if (args.json) return console.log(JSON.stringify(result, null, 2));
+  const limit = Number(args.limit) || 10;
+  for (const m of result.matches.slice(0, limit)) {
+    const day = (t) => (t || '').slice(0, 10);
+    console.log(`${m.title || '(no title)'}`);
+    console.log(`  ${day(m.first)}${day(m.last) !== day(m.first) ? ` to ${day(m.last)}` : ''}  ${m.key || 'not synced'}${m.here ? '' : '  (only in the remote)'}`);
+    if (m.snippet) console.log(`  "${m.snippet}"`);
+    if (!m.folder) {
+      console.log(`  No folder for it on this machine${m.here ? '' : ': clone the repository and open claude there'}. Session ${m.session}`);
+    } else {
+      if (!m.here) console.log(`  node "${SELF}" pull --cwd "${m.folder}" --session ${m.session}`);
+      console.log(`  cd "${m.folder}"\n  claude --resume ${m.session}`);
+    }
+    console.log('');
+  }
+  const notes = [`${result.matches.length} found in ${result.searched} conversations`];
+  if (result.matches.length > limit) notes.push(`showing ${limit}, use --limit for more`);
+  if (result.skippedOld) notes.push(`${result.skippedOld} older ones only in the remote not searched, use --all`);
+  if (result.errors.length) notes.push(`${result.errors.length} could not be read`);
+  if (result.remoteError) notes.push(`remote not searched: ${result.remoteError}`);
+  console.log(notes.join('; '));
+}
+
 async function cmdSync(mode, args) {
+  if (args.everywhere) {
+    if (mode !== 'pull') throw new Error('--everywhere works with pull and status only');
+    return cmdEverywhere(args);
+  }
   const result = await runSync(mode, args);
   if (args.json) return console.log(JSON.stringify(result, null, 2));
   if (result.excluded) return console.log(`${result.key}: excluded by config`);
@@ -199,6 +275,7 @@ async function cmdDoctor() {
 }
 
 async function cmdStatus(args) {
+  if (args.everywhere) return cmdStatusEverywhere(args);
   const config = loadConfig();
   const cwd = resolve(args.cwd || process.cwd());
   if (!config) {
@@ -255,6 +332,20 @@ function detach(args) {
   child.unref();
 }
 
+// The other projects, in the background and at most once every few minutes, so
+// their conversations are already here when they are opened.
+const EVERYWHERE_EVERY = 5 * 60000;
+async function detachEverywhere(config, skipKey) {
+  if (!config.hooks.pullOnStart || !config.hooks.pullEverywhere) return;
+  const mark = join(homeDir(), 'locks', 'everywhere.last');
+  try {
+    if (Date.now() - (await fs.stat(mark)).mtimeMs < EVERYWHERE_EVERY) return;
+  } catch {}
+  await fs.mkdir(dirname(mark), { recursive: true });
+  await fs.writeFile(mark, '');
+  detach(['hook-everywhere', '--skip-key', skipKey]);
+}
+
 async function cmdHook(args) {
   const input = await readStdin();
   const event = args._[1] || input.hook_event_name;
@@ -268,6 +359,7 @@ async function cmdHook(args) {
   if (isExcluded(key, config.exclude)) return;
 
   if (event === 'SessionStart') {
+    if (input.source !== 'compact') await detachEverywhere(config, key);
     if (input.source === 'resume' || input.source === 'fork') {
       // Only for a session that was downloaded and not resumed here yet. The
       // working directory recorded in a transcript also changes with every
@@ -328,13 +420,16 @@ try {
   else if (command === 'doctor') await cmdDoctor();
   else if (command === 'status') await cmdStatus(args);
   else if (['pull', 'push', 'sync'].includes(command)) await cmdSync(command, args);
+  else if (command === 'find') await cmdFind(args);
   else if (command === 'hook') await cmdHook(args);
+  // Under the lock's 10-minute limit; what is left goes in the next run.
+  else if (command === 'hook-everywhere') await runEverywhere({ skipKey: args.skipKey, deadline: Date.now() + 8 * 60000 });
   else {
     console.error(`Unknown command "${command}".\n\n${HELP}`);
     process.exitCode = 2;
   }
 } catch (e) {
-  if (command === 'hook') {
+  if (command.startsWith('hook')) {
     await log(`hook error: ${e.message}`); // a hook must never break the session
   } else {
     console.error(`session-sync: ${e.message}`);

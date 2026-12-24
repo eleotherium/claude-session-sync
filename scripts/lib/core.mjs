@@ -63,7 +63,7 @@ export function loadConfig() {
     machine: file.machine,
     keys: file.keys || {},
     exclude: file.exclude || [],
-    hooks: { pullOnStart: true, pushOnStop: true, midTurnSeconds: 60, ...(file.hooks || {}) },
+    hooks: { pullOnStart: true, pullEverywhere: true, pushOnStop: true, midTurnSeconds: 60, ...(file.hooks || {}) },
   };
 }
 
@@ -154,7 +154,7 @@ export function isExcluded(key, patterns = []) {
 
 // ---------- small file helpers ----------
 
-async function writeAtomic(file, data) {
+export async function writeAtomic(file, data) {
   await fs.mkdir(dirname(file), { recursive: true });
   const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
   await fs.writeFile(tmp, data);
@@ -257,7 +257,7 @@ const pad = (n) => String(n).padStart(12, '0');
 const manifestKeyFor = (config, key, sid) => `${config.prefix}/${key}/${sid}.json`;
 const segmentKeyFor = (config, key, sid, name) => `${config.prefix}/${key}/.seg/${sid}/${name}`;
 
-async function listLocal(projectDir) {
+export async function listLocal(projectDir) {
   const out = new Map();
   let names = [];
   try {
@@ -309,14 +309,33 @@ export function relate(mine, manifest) {
   return boundary.sha === sha256(mine) ? 'remote-ahead' : 'diverged';
 }
 
+// The whole remote copy of one session, checked against its manifest.
+export async function fetchSession(backend, config, key, sid) {
+  const buf = await backend.get(manifestKeyFor(config, key, sid));
+  if (!buf) throw new Error('the remote copy disappeared');
+  const manifest = JSON.parse(buf.toString('utf8'));
+  const parts = [];
+  for (const seg of manifest.segments) {
+    const gz = await backend.get(segmentKeyFor(config, key, sid, seg.name));
+    if (!gz) throw new Error('the remote copy changed while it was being read');
+    parts.push(gunzipSync(gz));
+  }
+  const content = Buffer.concat(parts);
+  if (content.length !== manifest.size || sha256(content) !== manifest.sha) throw new Error('the remote copy does not match its manifest');
+  return content;
+}
+
 /**
  * Sync one project folder with its remote key.
  *
  * mode: "pull" (remote -> local), "push" (local -> remote) or "sync" (both).
  * only: restrict to one session id (used by the Stop hook).
+ * sids: restrict to a set of session ids; remote: a listing already at hand.
+ * fork: false leaves a session changed on both sides alone.
+ * shouldStop: checked before each session, for limits other than time.
  * Returns { pulled, pushed, forked, skippedOld, errors } with session ids.
  */
-export async function syncProject({ backend, config, projectDir, key, mode = 'sync', only, all = false, deadline, now = Date.now() }) {
+export async function syncProject({ backend, config, projectDir, key, mode = 'sync', only, all = false, deadline, sids, remote: listing, fork = true, shouldStop, now = Date.now() }) {
   const result = { key, pulled: [], pushed: [], forked: [], unchanged: 0, skippedOld: 0, deferred: 0, errors: [], bytesUp: 0, bytesDown: 0 };
   const canPull = mode !== 'push';
   const canPush = mode !== 'pull';
@@ -324,8 +343,8 @@ export async function syncProject({ backend, config, projectDir, key, mode = 'sy
   const fresh = (date) => now - date.getTime() <= maxAge;
   const at = new Date(now).toISOString();
 
-  const [local, remote, saved] = await Promise.all([listLocal(projectDir), listRemote(backend, config, key), loadState(key)]);
-  const ids = only ? [only.toLowerCase()] : [...new Set([...local.keys(), ...remote.keys()])];
+  const [local, remote, saved] = await Promise.all([listLocal(projectDir), listing || listRemote(backend, config, key), loadState(key)]);
+  const ids = only ? [only.toLowerCase()] : sids ? [...sids] : [...new Set([...local.keys(), ...remote.keys()])];
   const touched = {};
   const file = (sid) => join(projectDir, `${sid}.jsonl`);
   const remember = (sid, content, etag, extra = {}) => {
@@ -392,6 +411,10 @@ export async function syncProject({ backend, config, projectDir, key, mode = 'sy
   };
 
   const install = async (sid, content, etag) => {
+    // The session may be open in another window: never replace lines written
+    // since this run looked at the file.
+    const size = await fs.stat(file(sid)).then((st) => st.size, () => undefined);
+    if (size !== local.get(sid)?.size) throw Object.assign(new Error('the local copy changed meanwhile'), { conflict: true });
     await writeAtomic(file(sid), content);
     // "arrived": this content came from elsewhere and has not been resumed here yet.
     remember(sid, content, etag, { arrived: true });
@@ -403,7 +426,7 @@ export async function syncProject({ backend, config, projectDir, key, mode = 'sy
   };
 
   for (const sid of ids) {
-    if (deadline && Date.now() > deadline) {
+    if ((deadline && Date.now() > deadline) || (await shouldStop?.())) {
       result.deferred++;
       continue;
     }
@@ -486,6 +509,10 @@ export async function syncProject({ backend, config, projectDir, key, mode = 'sy
           await backup(sid, mine);
           await install(sid, incoming, manifest.etag);
           result.pulled.push(sid);
+          continue;
+        }
+        if (!fork) {
+          result.deferred++;
           continue;
         }
         // Real divergence: the session was continued on two machines. Keep

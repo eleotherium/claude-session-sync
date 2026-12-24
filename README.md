@@ -44,6 +44,7 @@ Hooks do the rest:
 | When | What happens |
 |---|---|
 | You start `claude` in a repository | Sessions that are newer or missing here are downloaded before you type anything. Your local backlog is uploaded in the background. |
+| Right after that | Every other project in the remote is downloaded in the background, each into its own folder, at most once every 5 minutes. |
 | Claude finishes a turn, or the session ends | The current session is uploaded by a detached process. The turn is not delayed, and the upload survives closing the terminal. |
 | During a long turn | What is already written is uploaded at most once a minute, so turning the machine off mid-turn loses little. |
 | You resume a session that came from elsewhere | Claude is told the working directory changed, so it re-checks paths instead of trusting the old ones. |
@@ -111,6 +112,25 @@ session-sync push
 session-sync sync
 ```
 
+### Every project at once
+
+```sh
+session-sync find budget spreadsheet   # which conversation was it, and how to open it
+session-sync status --everywhere       # each project in the remote and its folder here
+session-sync pull --everywhere         # what the hook does in the background
+session-sync pull --everything         # the same, without the 30-day window
+```
+
+`find` looks at titles and at what you and Claude wrote (not tool output), ignoring case and
+accents, in every project here and in the remote. It keeps a local index in
+`~/.claude/session-sync/index/`, so only the first search is slow.
+
+A project's folder is found among the ones where you have already used Claude Code on this
+machine. When a repository has several, the root wins, and a session that is already in one of
+them stays there. A project without a folder here stays in the remote until you clone it and
+open `claude` in it. The background download stops when less than 3 GB of disk is free, and
+leaves sessions changed on both machines for when you open that project.
+
 `claude --resume` and `claude --continue` choose the session before any hook runs. Start
 plain `claude` and use `/resume`, or run `pull` first.
 
@@ -162,7 +182,7 @@ that was printed along the way. Treat the bucket like a backup of your home dire
   "maxAgeDays": 30,
   "keys": { "/absolute/folder": "custom/key" },
   "exclude": ["_local/*"],
-  "hooks": { "pullOnStart": true, "pushOnStop": true, "midTurnSeconds": 60 }
+  "hooks": { "pullOnStart": true, "pullEverywhere": true, "pushOnStop": true, "midTurnSeconds": 60 }
 }
 ```
 
@@ -172,7 +192,7 @@ that was printed along the way. Treat the bucket like a backup of your home dire
 | `maxAgeDays` | Only sessions changed within this many days are synced. `0` means no limit. |
 | `keys` | Force a key for a folder, for example when two clones use different remotes. |
 | `exclude` | Keys never synced. `*` is a wildcard. |
-| `hooks` | Turn the automatic pull or push off. `midTurnSeconds` is how often a running turn is uploaded (`0` = only when the turn ends). |
+| `hooks` | Turn the automatic pull or push off. `pullEverywhere: false` limits the pull to the project you open. `midTurnSeconds` is how often a running turn is uploaded (`0` = only when the turn ends). |
 
 How the key is chosen: the `origin` remote (or the first remote), normalized so
 `https://github.com/Owner/Repo.git`, `git@github.com:Owner/Repo.git` and

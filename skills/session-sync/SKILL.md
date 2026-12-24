@@ -1,6 +1,6 @@
 ---
 name: session-sync
-description: Set up, use and troubleshoot session-sync, which carries Claude Code conversations between machines through S3-compatible storage (Cloudflare R2, S3, B2, MinIO) or a shared folder. Use when the user wants to continue a conversation on another computer, asks why a session from another machine does not show up in /resume, wants to configure the storage, check what is synced, or a resumed conversation refers to paths that do not exist on this machine.
+description: Set up, use and troubleshoot session-sync, which carries Claude Code conversations between machines through S3-compatible storage (Cloudflare R2, S3, B2, MinIO) or a shared folder. Use when the user wants to continue a conversation on another computer, is looking for a past conversation and does not know which project it was in, asks why a session from another machine does not show up in /resume, wants to configure the storage, check what is synced, or a resumed conversation refers to paths that do not exist on this machine.
 ---
 
 # session-sync
@@ -22,6 +22,7 @@ The plugin's hooks call `session-sync hook`:
 | Hook | What it does |
 |---|---|
 | SessionStart (new session) | Pulls this project's sessions that are newer or missing here, then pushes the local backlog in the background. Prints a line only when something arrived. |
+| SessionStart (any) | Also pulls every other project in the remote, in the background, at most once every 5 minutes. |
 | SessionStart (resume) | The first time a downloaded session is resumed here, tells Claude the working directory changed: old absolute paths may not exist. |
 | Stop, SessionEnd | Pushes the current session in a detached process, so the turn is not delayed. |
 | UserPromptSubmit, PostToolUse | Same push while a turn is running, at most once every `hooks.midTurnSeconds` (default 60). |
@@ -38,6 +39,9 @@ Run them inside the project folder (or pass `--cwd <path>`).
 | `session-sync pull` | Bring sessions from the remote. Run it before `claude --resume` or `claude --continue`, because those pick the session before any hook runs. |
 | `session-sync push` | Send sessions. `--session <id>` for one. |
 | `session-sync sync` | Both. |
+| `session-sync find <words>` | Search titles and text of every conversation, in all projects, here and in the remote. Prints how to open each match. **First thing to run when the user is looking for a conversation.** |
+| `session-sync status --everywhere` | Every project in the remote, its folder on this machine and what is missing. |
+| `session-sync pull --everywhere` | Pull all projects, each into its own folder. `--everything` also ignores the age window. |
 | `session-sync doctor` | Writes, lists, reads and deletes a test object. First thing to run when something fails. |
 | `session-sync init ...` | Writes the config (see below). |
 
@@ -80,6 +84,9 @@ A local file replaced by a different remote version is first saved in
 
 ## Troubleshooting
 
+- Not sure which project the conversation was in: `session-sync find <words>`.
+- "no folder on this machine": the repository is not cloned here, or Claude Code was never
+  opened in it. Clone it and open `claude` there.
 - Session missing in `/resume`: run `session-sync status` in the folder. Compare the key on
   both machines; a different remote (fork, different host alias) gives a different key. Fix
   with `--key`, or a `keys` entry in the config mapping a folder to a key.
@@ -99,7 +106,7 @@ A local file replaced by a different remote version is first saved in
   "maxAgeDays": 30,
   "keys": { "/absolute/folder": "custom/key" },
   "exclude": ["_local/*"],
-  "hooks": { "pullOnStart": true, "pushOnStop": true, "midTurnSeconds": 60 }
+  "hooks": { "pullOnStart": true, "pullEverywhere": true, "pushOnStop": true, "midTurnSeconds": 60 }
 }
 ```
 

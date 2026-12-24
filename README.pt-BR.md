@@ -43,6 +43,7 @@ Os hooks fazem o resto:
 | Quando | O que acontece |
 |---|---|
 | Você abre o `claude` num repositório | As sessões mais novas ou que faltam aqui são baixadas antes de você digitar. O que só existe aqui sobe em segundo plano. |
+| Logo depois | Todos os outros projetos do armazenamento descem em segundo plano, cada um na sua pasta, no máximo uma vez a cada 5 minutos. |
 | O Claude termina um turno, ou a sessão acaba | A sessão atual sobe por um processo separado. O turno não atrasa, e o envio continua mesmo fechando o terminal. |
 | Durante um turno longo | O que já foi escrito sobe no máximo uma vez por minuto, então desligar a máquina no meio do turno perde pouco. |
 | Você retoma uma sessão que veio de outro lugar | O Claude é avisado de que a pasta de trabalho mudou e confere os caminhos em vez de confiar nos antigos. |
@@ -96,6 +97,26 @@ session-sync pull     # antes de `claude --resume` ou `claude --continue`
 session-sync push
 session-sync sync
 ```
+
+### Todos os projetos de uma vez
+
+```sh
+session-sync find planilha orçamento   # em qual conversa foi, e como abrir
+session-sync status --everywhere       # cada projeto do armazenamento e a pasta dele aqui
+session-sync pull --everywhere         # o que o hook faz em segundo plano
+session-sync pull --everything         # o mesmo, sem a janela de 30 dias
+```
+
+O `find` procura nos títulos e no que você e o Claude escreveram (não na saída de ferramentas),
+sem diferenciar maiúsculas e acentos, em todos os projetos daqui e do armazenamento. Ele guarda
+um índice local em `~/.claude/session-sync/index/`, então só a primeira busca é lenta.
+
+A pasta de cada projeto é descoberta entre as que você já abriu no Claude Code nesta máquina.
+Se o repositório tem várias, vale a raiz, e uma sessão que já está em uma delas continua lá.
+Projeto sem pasta aqui fica no armazenamento até você clonar e abrir o `claude` nele. O download
+em segundo plano para quando há menos de 3 GB livres no disco e deixa as sessões alteradas nas
+duas máquinas para quando você abrir aquele projeto. Para desligar, use
+`"hooks": { "pullEverywhere": false }` na configuração.
 
 `claude --resume` e `claude --continue` escolhem a sessão antes de qualquer hook rodar. Abra o
 `claude` normal e use `/resume`, ou rode `pull` antes.

@@ -8,8 +8,11 @@ import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, readFileSync, re
 import { join } from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { classify, encodeCwd, isExcluded, normalizeRemote, syncProject } from '../scripts/lib/core.mjs';
 import { DirBackend } from '../scripts/lib/dir.mjs';
+import { digest, find, match } from '../scripts/lib/find.mjs';
+import { planEverywhere, pullEverywhere } from '../scripts/lib/projects.mjs';
 import { canonicalQuery, signRequest } from '../scripts/lib/s3.mjs';
 
 const KEY = 'github.com/someone/project';
@@ -266,4 +269,146 @@ test('two machines writing the same session at the same instant never overwrite 
   assert.equal(again.forked.length, 1);
   assert.match(readFileSync(B.file(again.forked[0].fork), 'utf8'), /desktop/);
   assert.match(readFileSync(B.file(sid), 'utf8'), /laptop/);
+});
+
+// ---------- every project at once ----------
+
+// A machine with real folders and git remotes, sharing A's remote.
+function computer(remoteDir) {
+  const root = mkdtempSync(join(os.tmpdir(), 'session-sync-pc-'));
+  const claude = join(root, '.claude');
+  const config = { prefix: 'sessions', maxAgeDays: 30, machine: 'pc', keys: {}, exclude: [] };
+  const backend = new DirBackend({ path: remoteDir });
+  const folders = [];
+  const enter = () => {
+    process.env.CLAUDE_CONFIG_DIR = claude;
+    process.env.SESSION_SYNC_HOME = join(claude, 'session-sync');
+    mkdirSync(claude, { recursive: true });
+    writeFileSync(join(claude, '.claude.json'), JSON.stringify({ projects: Object.fromEntries(folders.map((f) => [f, {}])) }));
+  };
+  return {
+    config,
+    folder(name, key) {
+      const cwd = join(root, name);
+      mkdirSync(cwd, { recursive: true });
+      if (key) {
+        execFileSync('git', ['init', '-q', cwd]);
+        execFileSync('git', ['-C', cwd, 'remote', 'add', 'origin', `https://${key}.git`]);
+      }
+      folders.push(cwd);
+      const projectDir = join(claude, 'projects', encodeCwd(cwd));
+      return { cwd, projectDir, file: (sid) => join(projectDir, `${sid}.jsonl`) };
+    },
+    pull: (extra = {}) => (enter(), pullEverywhere({ backend, config, minFree: 0, ...extra })),
+    plan: () => (enter(), planEverywhere({ backend, config })),
+    push: (projectDir, key) => (enter(), syncProject({ backend, config, projectDir, key, mode: 'push' })),
+    find: (words, extra = {}) => (enter(), find({ backend, config, words, ...extra })),
+  };
+}
+
+const say = (sid, text, type = 'user') => JSON.stringify({ type, sessionId: sid, timestamp: '2026-01-02T03:04:05Z', message: { content: text } }) + '\n';
+
+async function laptopWith(sessions) {
+  const remote = mkdtempSync(join(os.tmpdir(), 'session-sync-remote-'));
+  const laptop = computer(remote);
+  const cloned = {};
+  for (const [key, sid, content] of sessions) {
+    const f = (cloned[key] ??= laptop.folder(key.replaceAll('/', '_'), key));
+    mkdirSync(f.projectDir, { recursive: true });
+    writeFileSync(f.file(sid), content);
+    await laptop.push(f.projectDir, key);
+  }
+  return remote;
+}
+
+test('pull everywhere puts each conversation in the folder of its repository', async () => {
+  const [a, b, c] = [randomUUID(), randomUUID(), randomUUID()];
+  const remote = await laptopWith([['github.com/me/one', a, say(a, 'one')], ['github.com/me/two', b, say(b, 'two')], ['github.com/me/not-cloned', c, say(c, 'three')]]);
+  const pc = computer(remote);
+  const one = pc.folder('work/uno', 'github.com/me/one');
+  const two = pc.folder('dos', 'github.com/me/two');
+  const r = await pc.pull();
+  assert.deepEqual(r.pulled.sort(), [a, b].sort());
+  assert.ok(existsSync(one.file(a)) && existsSync(two.file(b)));
+  assert.deepEqual(r.homeless, [{ key: 'github.com/me/not-cloned', sessions: 1 }]);
+  assert.deepEqual((await pc.pull()).pulled, []);
+});
+
+test('pull everywhere uses the repository root, and leaves a session where it already is', async () => {
+  const [a, b] = [randomUUID(), randomUUID()];
+  const key = 'github.com/me/repo';
+  const remote = await laptopWith([[key, a, say(a, 'x') + say(a, 'y')], [key, b, say(b, 'z')]]);
+  const pc = computer(remote);
+  const sub = pc.folder('repo/packages/api');
+  const root = pc.folder('repo', key);
+  mkdirSync(sub.projectDir, { recursive: true });
+  writeFileSync(sub.file(a), say(a, 'x'));
+  await pc.pull();
+  assert.equal(readFileSync(sub.file(a), 'utf8'), say(a, 'x') + say(a, 'y'));
+  assert.ok(!existsSync(root.file(a)), 'no second copy');
+  assert.ok(existsSync(root.file(b)));
+});
+
+test('pull everywhere skips the current project, old sessions, divergence and a full disk', async () => {
+  const sid = randomUUID();
+  const key = 'github.com/me/repo';
+  const remote = await laptopWith([[key, sid, say(sid, 'theirs')]]);
+  const pc = computer(remote);
+  const f = pc.folder('repo', key);
+  assert.deepEqual((await pc.pull({ skipKey: key })).pulled, []);
+  const full = await pc.pull({ minFree: Infinity });
+  assert.ok(full.lowDisk && full.deferred === 1 && !existsSync(f.file(sid)));
+
+  mkdirSync(f.projectDir, { recursive: true });
+  writeFileSync(f.file(sid), say(sid, 'mine'));
+  const r = await pc.pull();
+  assert.deepEqual([r.pulled, r.forked, r.deferred], [[], [], 1]);
+  assert.equal(readFileSync(f.file(sid), 'utf8'), say(sid, 'mine'));
+
+  const old = new Date(Date.now() - 60 * 86400000);
+  utimesSync(join(remote, 'sessions', ...key.split('/'), `${sid}.json`), old, old);
+  const other = computer(remote);
+  const g = other.folder('repo', key);
+  assert.equal((await other.pull()).skippedOld, 1);
+  assert.equal((await other.plan())[0].old, 1);
+  await other.pull({ all: true });
+  assert.ok(existsSync(g.file(sid)));
+});
+
+test('a line written while a newer copy is being downloaded is not lost', async () => {
+  const { A, B } = world();
+  const sid = randomUUID();
+  writeFileSync(A.file(sid), line(sid, '1'));
+  await A.run('push');
+  await B.run('pull');
+  appendFileSync(A.file(sid), line(sid, '2'));
+  await A.run('push');
+  const get = DirBackend.prototype.get;
+  DirBackend.prototype.get = async function (key) {
+    if (key.endsWith('.gz')) appendFileSync(B.file(sid), line(sid, 'typed meanwhile'));
+    return get.call(this, key);
+  };
+  try {
+    const r = await B.run('pull');
+    assert.deepEqual([r.pulled, r.deferred], [[], 1]);
+  } finally {
+    DirBackend.prototype.get = get;
+  }
+  assert.match(readFileSync(B.file(sid), 'utf8'), /typed meanwhile/);
+});
+
+test('find looks here and in the remote, ignoring accents and tool output', async () => {
+  const [a, b] = [randomUUID(), randomUUID()];
+  const remote = await laptopWith([
+    ['github.com/me/cloud-only', a, say(a, 'monitora o grupo de Promoções') + JSON.stringify({ type: 'ai-title', aiTitle: 'Relay' }) + '\n'],
+    ['github.com/me/repo', b, say(b, [{ type: 'tool_result', content: 'grupo promoções' }]) + say(b, 'grupo', 'assistant')],
+  ]);
+  const pc = computer(remote);
+  pc.folder('repo', 'github.com/me/repo');
+  await pc.pull();
+  const r = await pc.find(['PROMOCOES', 'grupo']);
+  assert.deepEqual(r.matches.map((m) => [m.session, m.title, m.here, m.folder]), [[a, 'Relay', false, null]]);
+  assert.equal(r.searched, 2);
+  assert.deepEqual((await pc.find(['promocoes'])).matches.map((m) => m.session), [a]); // from the index
+  assert.equal(match(digest(Buffer.from(say(b, 'only one'))), ['one', 'missing']), null);
 });
